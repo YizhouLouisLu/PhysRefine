@@ -104,6 +104,7 @@ const DEFAULT_DEEPSEEK_MODEL = 'deepseek-flash';
 const DEFAULT_OPENAI_COMPAT_BASE_URL = 'https://api.openai.com/v1';
 const DEFAULT_OPENAI_COMPAT_MODEL = 'gpt-6.2-sol';
 const CLI_TIMEOUT_MS = 180_000;
+const CODEX_CLI_TIMEOUT_MS = 600_000;
 const API_TIMEOUT_MS = 180_000;
 const CLI_MAX_STDOUT_BYTES = 4 * 1024 * 1024;
 const SAFE_MODEL_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}$/;
@@ -284,7 +285,8 @@ function getProviderStatuses(forceRefresh = false): ProviderStatusPayload[] {
 function spawnCliWithStdin(
   binary: string,
   args: string[],
-  stdinText: string
+  stdinText: string,
+  timeoutMs = CLI_TIMEOUT_MS
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, {
@@ -303,12 +305,12 @@ function spawnCliWithStdin(
         child.kill('SIGTERM');
         reject(
           Object.assign(
-            new Error(`Local CLI (${binary}) timed out after ${CLI_TIMEOUT_MS / 1000}s.`),
+            new Error(`Local CLI (${binary}) timed out after ${timeoutMs / 1000}s.`),
             { status: 504 }
           )
         );
       }
-    }, CLI_TIMEOUT_MS);
+    }, timeoutMs);
 
     child.stdout.on('data', (chunk: Buffer) => {
       if (stdout.length < CLI_MAX_STDOUT_BYTES) {
@@ -608,6 +610,12 @@ ${params.userPrompt}`;
       '--skip-git-repo-check',
       '--sandbox',
       'read-only',
+      '--disable',
+      'shell_tool',
+      '-c',
+      'developer_instructions="Analyze only the supplied text. Return the requested JSON directly without calling tools or reading files."',
+      '-c',
+      'web_search="disabled"',
       '--output-last-message',
       tmpFile,
     ];
@@ -616,7 +624,7 @@ ${params.userPrompt}`;
     }
 
     try {
-      const result = await spawnCliWithStdin(bin, args, combinedPrompt);
+      const result = await spawnCliWithStdin(bin, args, combinedPrompt, CODEX_CLI_TIMEOUT_MS);
       let fileOutput = '';
       if (fs.existsSync(tmpFile)) {
         fileOutput = fs.readFileSync(tmpFile, 'utf8');
