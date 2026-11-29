@@ -72,6 +72,7 @@ export interface ManuscriptSection {
   kind: SectionKind;
   title: string;
   rawLatex: string;
+  sourceStart: number;
   paragraphCount: number;
   equationCount: number;
   labels: string[];
@@ -166,6 +167,12 @@ export interface LoadedLatexProject {
   unmatchedIncludes: string[];
 }
 
+export interface LatexSelection {
+  start: number;
+  end: number;
+  latex: string;
+}
+
 export interface MicroEditResult {
   revisedLatex: string;
   rationale: string;
@@ -252,6 +259,14 @@ export interface PaperSnapshot {
   sectionCount: number;
 }
 
+export interface ScopeAuditCache {
+  sourceLatex?: string;
+  critiques: RefereeCritique[];
+  revisions: RevisionBlock[];
+  selectedCritiqueIds: string[];
+  acceptedIndices: number[];
+}
+
 export interface PaperProject {
   id: string;
   title: string;
@@ -261,6 +276,8 @@ export interface PaperProject {
   baselineLatex: string;
   bibtexContent: string;
   snapshots: PaperSnapshot[];
+  scopeAuditCache?: Record<string, ScopeAuditCache>;
+  lastSectionId?: string;
   updatedAt: string;
 }
 

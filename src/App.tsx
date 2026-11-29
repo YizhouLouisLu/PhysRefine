@@ -5,6 +5,7 @@ import type {
   AuthorStyleProfile,
   GlobalIssue,
   GlobalPaperContext,
+  LatexSelection,
   LoadedLatexProject,
   MicroEditResult,
   PaperProject,
@@ -15,6 +16,7 @@ import type {
   RebuttalItem,
   RefereeCritique,
   RevisionBlock,
+  ScopeAuditCache,
   StyleRule,
   TargetJournal,
 } from './types/audit';
@@ -26,6 +28,8 @@ import {
 import {
   extractMacroInventory,
   getLockedTokens,
+  normalizeLatexNewlines,
+  originalLatexOffset,
   parseLatexDocumentSections,
   replaceSectionInDocument,
   splitLatexParagraphs,
@@ -50,13 +54,6 @@ type ActiveTab =
   | 'rebuttal'
   | 'diff'
   | 'rules';
-
-interface ScopeAuditCache {
-  critiques: RefereeCritique[];
-  revisions: RevisionBlock[];
-  selectedCritiqueIds: string[];
-  acceptedIndices: number[];
-}
 
 const RULES_STORAGE_KEY = 'physrefine_style_rules_v1';
 const LANG_STORAGE_KEY = 'physrefine_ui_lang_v1';
@@ -252,7 +249,7 @@ export default function App() {
   );
   const [isExtractingProfile, setIsExtractingProfile] = useState(false);
   const [activeTab, setActiveTab] = useState<ActiveTab>('manuscript');
-  const [activeSectionId, setActiveSectionId] = useState<string | 'full'>('full');
+  const [activeSectionId, setActiveSectionId] = useState(initialProject.lastSectionId ?? 'full');
   const [baselineLatex, setBaselineLatex] = useState<string>(initialProject.baselineLatex);
   const [bibtexContent, setBibtexContent] = useState<string>(initialProject.bibtexContent || '');
   const [loadedProject, setLoadedProject] = useState<LoadedLatexProject | null>(null);
@@ -267,7 +264,9 @@ export default function App() {
   const [rebuttalItems, setRebuttalItems] = useState<RebuttalItem[]>([]);
   const [isParsingRebuttal, setIsParsingRebuttal] = useState(false);
   const [patchingRebuttalId, setPatchingRebuttalId] = useState<string | null>(null);
-  const [scopeCache, setScopeCache] = useState<Record<string, ScopeAuditCache>>({});
+  const [scopeCache, setScopeCache] = useState<Record<string, ScopeAuditCache>>(
+    initialProject.scopeAuditCache ?? {}
+  );
   const [focusedParagraph, setFocusedParagraph] = useState<number | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
@@ -348,7 +347,9 @@ export default function App() {
           p.conventionsNote === session.conventionsNote &&
           p.rawLatexInput === session.rawLatexInput &&
           p.baselineLatex === baselineLatex &&
-          p.bibtexContent === bibtexContent
+          p.bibtexContent === bibtexContent &&
+          p.scopeAuditCache === scopeCache &&
+          p.lastSectionId === activeSectionId
         ) {
           return p;
         }
@@ -360,6 +361,8 @@ export default function App() {
           rawLatexInput: session.rawLatexInput,
           baselineLatex,
           bibtexContent,
+          scopeAuditCache: scopeCache,
+          lastSectionId: activeSectionId,
           updatedAt: new Date().toISOString(),
         };
       });
@@ -372,13 +375,35 @@ export default function App() {
     session.rawLatexInput,
     baselineLatex,
     bibtexContent,
+    scopeCache,
+    activeSectionId,
   ]);
 
-  // Debounced multi-paper localStorage persistence (prevents keystroke lag & recovers from quota errors)
+  // Persist audit changes and project switches promptly. Debounce manuscript typing.
   const latestProjectsRef = useRef({ projects, activeProjectId });
   latestProjectsRef.current = { projects, activeProjectId };
+  const lastAuditSave = useRef<{
+    projectId: string;
+    cache: PaperProject['scopeAuditCache'];
+    sectionId: PaperProject['lastSectionId'];
+  } | null>(null);
 
   useEffect(() => {
+    const active = projects.find((project) => project.id === activeProjectId);
+    const previous = lastAuditSave.current;
+    if (
+      previous?.projectId !== activeProjectId ||
+      previous.cache !== active?.scopeAuditCache ||
+      previous.sectionId !== active?.lastSectionId
+    ) {
+      lastAuditSave.current = {
+        projectId: activeProjectId,
+        cache: active?.scopeAuditCache,
+        sectionId: active?.lastSectionId,
+      };
+      persistProjectsSafely(projects, activeProjectId);
+      return;
+    }
     const timer = window.setTimeout(() => {
       persistProjectsSafely(projects, activeProjectId);
     }, 450);
@@ -391,7 +416,11 @@ export default function App() {
       persistProjectsSafely(curProjects, curId);
     };
     window.addEventListener('beforeunload', flush);
-    return () => window.removeEventListener('beforeunload', flush);
+    window.addEventListener('pagehide', flush);
+    return () => {
+      window.removeEventListener('beforeunload', flush);
+      window.removeEventListener('pagehide', flush);
+    };
   }, []);
 
   // Parse the full manuscript into logical sections
@@ -426,7 +455,10 @@ export default function App() {
   );
 
   // Active scope cached critiques & revisions
-  const currentScopeData = scopeCache[effectiveScopeKey];
+  const cachedScope = scopeCache[effectiveScopeKey];
+  const currentScopeData = cachedScope?.sourceLatex === undefined || cachedScope.sourceLatex === activeScopeLatex
+    ? cachedScope
+    : undefined;
   const activeCritiques = currentScopeData?.critiques ?? [];
   const activeRevisions = currentScopeData?.revisions ?? [];
   const selectedCritiqueIds = useMemo(
@@ -440,13 +472,18 @@ export default function App() {
 
   const auditedSectionIds = useMemo(() => {
     const set = new Set<string>();
-    for (const [key, val] of Object.entries(scopeCache)) {
-      if (val.revisions.length > 0 || val.critiques.length > 0) {
-        set.add(key);
+    for (const section of sections) {
+      const result = scopeCache[section.id];
+      if (
+        result &&
+        (result.sourceLatex === undefined || result.sourceLatex === section.rawLatex) &&
+        (result.revisions.length > 0 || result.critiques.length > 0)
+      ) {
+        set.add(section.id);
       }
     }
     return set;
-  }, [scopeCache]);
+  }, [scopeCache, sections]);
 
   const isBusy =
     isAnalyzingGlobal ||
@@ -574,10 +611,10 @@ export default function App() {
     setLoadedProject(null);
     setGlobalContext(null);
     setMathIssues([]);
-    setScopeCache({});
+    setScopeCache(target.scopeAuditCache ?? {});
     setRawRefereeReport('');
     setRebuttalItems([]);
-    setActiveSectionId('full');
+    setActiveSectionId(target.lastSectionId ?? 'full');
     setFocusedParagraph(null);
     setErrorMessage(null);
     setNoticeMessage(
@@ -650,11 +687,11 @@ export default function App() {
       setLoadedProject(null);
       setGlobalContext(null);
       setMathIssues([]);
-      setScopeCache({});
+      setScopeCache(next.scopeAuditCache ?? {});
       setRawRefereeReport('');
       setRebuttalItems([]);
       setFocusedParagraph(null);
-      setActiveSectionId('full');
+      setActiveSectionId(next.lastSectionId ?? 'full');
       setErrorMessage(null);
       setNoticeMessage(
         lang === 'zh'
@@ -797,6 +834,9 @@ export default function App() {
     }));
     updateCurrentScopeCache(scopeKey, (prev) => ({
       ...prev,
+      sourceLatex: scopeLatex,
+      critiques: prev.sourceLatex === scopeLatex ? prev.critiques : [],
+      selectedCritiqueIds: prev.sourceLatex === scopeLatex ? prev.selectedCritiqueIds : [],
       revisions,
       acceptedIndices: revisions.map((r) => r.paragraphIndex),
     }));
@@ -1058,12 +1098,6 @@ export default function App() {
       critiques: [],
       revisions: [],
     }));
-    updateCurrentScopeCache(scopeKey, () => ({
-      critiques: [],
-      revisions: [],
-      selectedCritiqueIds: [],
-      acceptedIndices: [],
-    }));
     setActiveTab('referee');
 
     try {
@@ -1099,10 +1133,12 @@ export default function App() {
         critiques,
         status: 'rewriting',
       }));
-      updateCurrentScopeCache(scopeKey, (prev) => ({
-        ...prev,
+      updateCurrentScopeCache(scopeKey, () => ({
+        sourceLatex: scopeLatex,
         critiques,
+        revisions: [],
         selectedCritiqueIds: allIds,
+        acceptedIndices: [],
       }));
 
       await runRewriteAgent(scopeKey, scopeTitle, scopeLatex, scopeParagraphs, critiques);
@@ -1227,27 +1263,26 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  // Feature 2: Notion-style inline paragraph micro-edit
-  const handleRunParagraphMicroEdit = async (
-    paragraphIndex: number,
+  const requestMicroEdit = async (
+    paragraphLatex: string,
     instruction: string,
-    selectedSnippet?: string
+    selection?: { start: number; end: number },
+    signal?: AbortSignal
   ): Promise<MicroEditResult> => {
-    const targetPara = activeParagraphs[paragraphIndex];
-    if (!targetPara) {
-      throw new Error('Target paragraph could not be found.');
-    }
-    const lockedTokens = getLockedTokens(targetPara);
+    const editableLatex = selection
+      ? paragraphLatex.slice(selection.start, selection.end)
+      : paragraphLatex;
     const res = await fetch('/api/audit/micro-edit', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal,
       body: JSON.stringify({
-        paragraphLatex: targetPara,
-        selectedSnippet,
+        paragraphLatex,
+        selection,
         instruction,
         conventionsNote: session.conventionsNote,
         targetJournal: session.targetJournal,
-        lockedTokens,
+        lockedTokens: getLockedTokens(editableLatex),
         uiLanguage: lang,
         globalContext: globalContext ?? undefined,
         styleProfile: styleProfile?.enabled ? styleProfile : undefined,
@@ -1257,22 +1292,55 @@ export default function App() {
     });
     const data = await safeReadJson<{
       revisedLatex?: string;
+      replacementLatex?: string;
       rationale?: string;
       error?: string;
     }>(res);
-    if (!res.ok || !data.revisedLatex) {
-      throw new Error(data.error || 'Inline paragraph micro-edit failed.');
+    const revisedLatex = selection ? data.replacementLatex : data.revisedLatex;
+    if (!res.ok || typeof revisedLatex !== 'string') {
+      throw new Error(data.error || t.manuscript.microEditFailed);
     }
-    return {
-      revisedLatex: data.revisedLatex,
-      rationale: data.rationale || '',
-    };
+    return { revisedLatex, rationale: data.rationale || '' };
   };
 
-  const handleApplyParagraphMicroEdit = (
-    paragraphIndex: number,
-    nextParagraphLatex: string
+  const handleRunParagraphMicroEdit = async (paragraphIndex: number, instruction: string) => {
+    const paragraph = activeParagraphs[paragraphIndex];
+    if (!paragraph) throw new Error(t.manuscript.microEditStale);
+    return requestMicroEdit(paragraph, instruction);
+  };
+
+  const handleRunSelectionMicroEdit = async (
+    selection: LatexSelection,
+    instruction: string,
+    signal: AbortSignal
   ) => {
+    const scope = normalizeLatexNewlines(activeScopeLatex);
+    if (scope.slice(selection.start, selection.end) !== selection.latex) {
+      throw new Error(t.manuscript.microEditStale);
+    }
+    const contextStart = Math.max(0, selection.start - 1000);
+    const contextEnd = Math.min(scope.length, selection.end + 1000);
+    return requestMicroEdit(
+      scope.slice(contextStart, contextEnd),
+      instruction,
+      { start: selection.start - contextStart, end: selection.end - contextStart },
+      signal
+    );
+  };
+
+  const commitMicroEdit = (nextFull: string, snapshotLabel: string, notice: string) => {
+    setSession((prev) => ({ ...prev, rawLatexInput: nextFull }));
+    setScopeCache((prev) => {
+      const next = { ...prev };
+      delete next[effectiveScopeKey];
+      delete next.full;
+      return next;
+    });
+    appendSnapshotToActiveProject(snapshotLabel, nextFull);
+    setNoticeMessage(notice);
+  };
+
+  const handleApplyParagraphMicroEdit = (paragraphIndex: number, nextParagraphLatex: string) => {
     const updatedParagraphs = activeParagraphs.map((p, idx) =>
       idx === paragraphIndex ? nextParagraphLatex.trim() : p
     );
@@ -1280,21 +1348,33 @@ export default function App() {
     const nextFull = activeSection
       ? replaceSectionInDocument(sections, activeSection.id, nextScope)
       : nextScope;
-    handleActiveScopeLatexChange(nextScope);
-    // Clear stale cached diffs for the modified scope (and full paper) so Diff view stays truthful
-    setScopeCache((prev) => {
-      const next = { ...prev };
-      delete next[effectiveScopeKey];
-      delete next.full;
-      return next;
-    });
-    appendSnapshotToActiveProject(
+    commitMicroEdit(
+      nextFull,
       lang === 'zh'
-        ? `划词微调 P${paragraphIndex + 1} (${activeScopeTitle})`
-        : `Inline Micro-Edit P${paragraphIndex + 1} (${activeScopeTitle})`,
-      nextFull
+        ? `段落微调 P${paragraphIndex + 1} (${activeScopeTitle})`
+        : `Paragraph Micro-Edit P${paragraphIndex + 1} (${activeScopeTitle})`,
+      t.banner.microEditAppliedNotice(paragraphIndex + 1)
     );
-    setNoticeMessage(t.banner.microEditAppliedNotice(paragraphIndex + 1));
+  };
+
+  const handleApplySelectionMicroEdit = (selection: LatexSelection, replacement: string) => {
+    const full = session.rawLatexInput;
+    const scopeStart = activeSection?.sourceStart ?? 0;
+    const start = originalLatexOffset(full, scopeStart + selection.start);
+    const end = originalLatexOffset(full, scopeStart + selection.end);
+    if (
+      normalizeLatexNewlines(activeScopeLatex).slice(selection.start, selection.end) !== selection.latex ||
+      normalizeLatexNewlines(full.slice(start, end)) !== selection.latex
+    ) {
+      return false;
+    }
+    const nextFull = full.slice(0, start) + replacement + full.slice(end);
+    commitMicroEdit(
+      nextFull,
+      `${t.manuscript.selectionEditTitle} (${activeScopeTitle})`,
+      t.banner.selectionEditAppliedNotice
+    );
+    return true;
   };
 
   // Feature: Read-Only Physics Equation Dimensional, Tensor Index & Sign Audit
@@ -1853,6 +1933,7 @@ export default function App() {
           <div className="flex-1 min-h-0">
             {activeTab === 'manuscript' && (
               <ManuscriptView
+                key={`${activeProjectId}:${effectiveScopeKey}`}
                 lang={lang}
                 activeScopeLatex={activeScopeLatex}
                 onActiveScopeLatexChange={handleActiveScopeLatexChange}
@@ -1872,6 +1953,8 @@ export default function App() {
                 onResetBaseline={handleResetBaseline}
                 onRunParagraphMicroEdit={handleRunParagraphMicroEdit}
                 onApplyParagraphMicroEdit={handleApplyParagraphMicroEdit}
+                onRunSelectionMicroEdit={handleRunSelectionMicroEdit}
+                onApplySelectionMicroEdit={handleApplySelectionMicroEdit}
                 onInspectParagraphCritiques={() => setActiveTab('referee')}
                 disabled={isBusy}
               />

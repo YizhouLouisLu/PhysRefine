@@ -296,6 +296,7 @@ export const UI_TEXT = {
         `Agent 2 generated targeted fixes across ${count} affected sections. Switch sections in the left outline to review and merge each diff.`,
       microEditAppliedNotice: (paraNum: number) =>
         `Updated Paragraph ${paraNum} inline. Your latexdiff baseline is preserved for redline export.`,
+      selectionEditAppliedNotice: 'Replaced the selected text.',
       zipLoadedNotice: (root: string, count: number, bibs: number) =>
         `Loaded multi-file project "${root}" (${count} included .tex files merged${bibs > 0 ? `, ${bibs} BibTeX entries indexed` : ''}).`,
       rebuttalParsedNotice: (count: number) =>
@@ -411,7 +412,8 @@ export const UI_TEXT = {
       clear: 'Clear',
       sourceHeader: 'LaTeX Source',
       previewHeader: 'Typeset Manuscript Preview',
-      previewSub: 'Highlight text or click Ask AI to micro-edit',
+      selectionHint: 'Select a word or sentence to edit',
+      previewSub: 'Select text to edit it in place',
       sourcePlaceholder:
         'Paste an entire .tex paper (with Abstract and \\section{...}), or import a .tex / Overleaf .zip archive above...',
       emptyTitle: 'No LaTeX loaded',
@@ -425,7 +427,17 @@ export const UI_TEXT = {
       projectBanner: (root: string, included: number, bibs: number) =>
         `Multi-file project: ${root} · ${included} included .tex merged${bibs > 0 ? ` · ${bibs} BibTeX keys` : ''}`,
       microEditBtn: 'Ask AI',
-      microEditSelectionTag: 'Selected snippet:',
+      selectionEditTitle: 'Edit selection',
+      selectionEditPlaceholder: 'How should this text change?',
+      selectionEditApply: 'Replace Selection',
+      selectionEditPresets: [
+        { label: 'Polish', prompt: 'Polish the selected wording while preserving its meaning and notation.' },
+        { label: 'Shorten', prompt: 'Make the selected wording more concise while preserving its meaning and notation.' },
+      ],
+      selectionEditChanges: 'Suggested change',
+      selectionEditUnmapped: 'Select plain text here or edit the LaTeX source.',
+      microEditFailed: 'The edit request failed.',
+      microEditStale: 'The source changed. Select the text again.',
       microEditPlaceholder:
         'Tell AI how to tweak this paragraph (e.g., trim 20%, state slow-roll limit, Weinberg tone)...',
       microEditRun: 'Rewrite',
@@ -592,6 +604,7 @@ export const UI_TEXT = {
         `改写智能体已完成全部 ${count} 个受影响章节的宏观问题修复，可在左侧章节树依次核对并合并。`,
       microEditAppliedNotice: (paraNum: number) =>
         `已原位更新第 ${paraNum} 段，初始基线已保留，可随时导出 latexdiff 红线对比版。`,
+      selectionEditAppliedNotice: '已替换所选文字。',
       zipLoadedNotice: (root: string, count: number, bibs: number) =>
         `已解包多文件项目「${root}」（自动展开 ${count} 个子 .tex 文件${bibs > 0 ? `，索引 ${bibs} 条 BibTeX 文献` : ''}）。`,
       rebuttalParsedNotice: (count: number) =>
@@ -706,7 +719,8 @@ export const UI_TEXT = {
       clear: '清空',
       sourceHeader: 'LaTeX 源码',
       previewHeader: '学术排版实时预览',
-      previewSub: '划词或点击段落右上角「微调」可原位精修',
+      selectionHint: '划选词句即可微调',
+      previewSub: '划选词句即可微调',
       sourcePlaceholder:
         '在此粘贴完整的 .tex 论文（包含 Abstract 与多个 \\section{...}），或点击上方导入本地 .tex / Overleaf .zip 项目包...',
       emptyTitle: '尚未载入 LaTeX 手稿',
@@ -719,7 +733,17 @@ export const UI_TEXT = {
       projectBanner: (root: string, included: number, bibs: number) =>
         `已载入多文件项目：${root} · 自动合并 ${included} 个子文件${bibs > 0 ? ` · 识别 ${bibs} 条 BibTeX 文献` : ''}`,
       microEditBtn: '微调',
-      microEditSelectionTag: '已划选片段：',
+      selectionEditTitle: '词句微调',
+      selectionEditPlaceholder: '输入对所选文字的修改要求',
+      selectionEditApply: '替换选区',
+      selectionEditPresets: [
+        { label: '润色', prompt: '润色所选文字，保留原意与 LaTeX 记号。' },
+        { label: '精简', prompt: '精简所选文字，保留原意与 LaTeX 记号。' },
+      ],
+      selectionEditChanges: '修改建议',
+      selectionEditUnmapped: '请划选普通文字，或在左侧 LaTeX 源码中选择。',
+      microEditFailed: '微调请求未能完成。',
+      microEditStale: '源码已变动，请重新划选。',
       microEditPlaceholder:
         '输入针对本段的修改指令（如：压缩 20% 篇幅、补全慢滚近似条件、改为 Weinberg 风格）...',
       microEditRun: '执行微调',

@@ -1434,6 +1434,7 @@ app.post('/api/audit/micro-edit', async (req, res) => {
     const body = req.body as {
       paragraphLatex?: string;
       selectedSnippet?: string;
+      selection?: { start: number; end: number };
       instruction?: string;
       conventionsNote?: string;
       targetJournal?: TargetJournal;
@@ -1445,7 +1446,26 @@ app.post('/api/audit/micro-edit', async (req, res) => {
       providerConfig?: ProviderConfigPayload;
     };
 
-    const paragraphLatex = typeof body.paragraphLatex === 'string' ? body.paragraphLatex.trim() : '';
+    const sourceLatex = typeof body.paragraphLatex === 'string' ? body.paragraphLatex : '';
+    const paragraphLatex = sourceLatex.trim();
+    const selection = body.selection;
+    let selectedLatex: string | undefined;
+    if (selection !== undefined) {
+      if (
+        !selection ||
+        !Number.isInteger(selection.start) ||
+        !Number.isInteger(selection.end) ||
+        selection.start < 0 ||
+        selection.start >= selection.end ||
+        selection.end > sourceLatex.length ||
+        !sourceLatex.slice(selection.start, selection.end).trim()
+      ) {
+        res.status(400).json({ error: 'The selected LaTeX range is invalid.' });
+        return;
+      }
+      selectedLatex = sourceLatex.slice(selection.start, selection.end);
+    }
+    const outputField = selectedLatex === undefined ? 'revisedLatex' : 'replacementLatex';
     const instruction = typeof body.instruction === 'string' ? body.instruction.trim() : '';
     const selectedSnippet =
       typeof body.selectedSnippet === 'string' ? body.selectedSnippet.trim() : '';
@@ -1467,13 +1487,17 @@ app.post('/api/audit/micro-edit', async (req, res) => {
     const conventionsNote = (body.conventionsNote ?? '').trim() || 'Not specified';
     const lockedTokens = Array.isArray(body.lockedTokens) ? body.lockedTokens : [];
 
-    const systemInstruction = `You are a Precision Theoretical Physics LaTeX Editor inside PhysRefine executing a user's targeted inline instruction on a single paragraph for ${targetJournal}.
+    const systemInstruction = `You are a Precision Theoretical Physics LaTeX Editor inside PhysRefine executing a user's targeted inline instruction for ${targetJournal}.
 
 Rules:
 1. Execute the user's instruction faithfully and concisely without introducing AI fluff ("delve", "tapestry", "pivotal", "not just X, but Y", dangling "-ing" summary tails, or promotional adjectives).
-2. If a specific Selected Snippet is supplied, focus your revision primarily on that snippet and its immediate grammatical/logical connection while leaving unrelated parts of the paragraph untouched.
+2. ${
+      selectedLatex !== undefined
+        ? 'Rewrite only the selected LaTeX. The preceding and following text are read-only context. Return only the replacement for the selection, with no added surrounding context. Preserve math and LaTeX commands inside the selection verbatim. Match the boundary spacing and punctuation so the replacement fits in place.'
+        : 'Revise a single paragraph. If a Selected Snippet is supplied, focus on that snippet and its immediate connection to the paragraph.'
+    }
 3. Preserve ALL existing LaTeX macros, \\label{...}, \\eqref{...}, \\ref{...}, \\cite{...}, custom commands, and equation environments verbatim unless the user explicitly asks to alter an equation or symbol.
-4. Keep \`revisedLatex\` in publication-grade academic English LaTeX matching ${targetJournal} conventions (or the paragraph's original language).
+4. Keep \`${outputField}\` in publication-grade academic English LaTeX matching ${targetJournal} conventions (or the paragraph's original language).
 ${
   uiLanguage === 'zh'
     ? '5. Write `rationale` in 1-2 concise sentences of Simplified Chinese explaining what changed.'
@@ -1486,54 +1510,69 @@ ${JOURNAL_STYLE_GUIDES[targetJournal]}`;
     const globalBlock = formatGlobalContextBlock(body.globalContext, body.activeSectionTitle);
     const styleBlock = formatStyleProfileBlock(body.styleProfile);
 
+    const editingTarget = selectedLatex !== undefined && selection
+      ? JSON.stringify({
+          precedingLatex: sourceLatex.slice(0, selection.start),
+          selectedLatex,
+          followingLatex: sourceLatex.slice(selection.end),
+        })
+      : `${selectedSnippet ? `User-Highlighted Snippet within the Paragraph:\n"${selectedSnippet}"\n\n` : ''}Original Paragraph LaTeX:
+<<<PARAGRAPH>>>
+${paragraphLatex}
+<<<END PARAGRAPH>>>`;
+
     const userPrompt = `${globalBlock ? `${globalBlock}\n\n` : ''}${styleBlock ? `${styleBlock}\n\n` : ''}Author's Stated Conventions Note:
 ${conventionsNote}
 
-Locked LaTeX Tokens in this Paragraph (must be preserved):
+Locked LaTeX Tokens in the editable text (preserve verbatim):
 ${lockedTokens.length > 0 ? lockedTokens.join(', ') : 'None detected'}
 
-${selectedSnippet ? `User-Highlighted Snippet within the Paragraph:\n"${selectedSnippet}"\n\n` : ''}User's Custom Editing Instruction:
+User's Custom Editing Instruction:
 ${instruction}
 
-Original Paragraph LaTeX:
-<<<PARAGRAPH>>>
-${paragraphLatex}
-<<<END PARAGRAPH>>>
+${editingTarget}
 
-Return a single JSON object: { "revisedLatex": string, "rationale": string }.`;
+Return a single JSON object: { "${outputField}": string, "rationale": string }.`;
 
     const rawText = await generateStructuredJson({
       providerConfig: body.providerConfig,
       systemInstruction,
       userPrompt,
       expectedRoot: 'object',
-      jsonContractHint: 'JSON Object: { "revisedLatex": string, "rationale": string }',
+      jsonContractHint: `JSON Object: { "${outputField}": string, "rationale": string }`,
       responseSchema: {
         type: Type.OBJECT,
         properties: {
-          revisedLatex: { type: Type.STRING },
+          [outputField]: { type: Type.STRING },
           rationale: { type: Type.STRING },
         },
-        required: ['revisedLatex', 'rationale'],
+        required: [outputField, 'rationale'],
       },
     });
 
-    const parsed = safeParseModelJson<{ revisedLatex?: string; rationale?: string }>(
+    const parsed = safeParseModelJson<{ revisedLatex?: string; replacementLatex?: string; rationale?: string }>(
       rawText,
       'object'
     );
-    const revisedLatex =
-      typeof parsed.revisedLatex === 'string' && parsed.revisedLatex.trim().length > 0
-        ? parsed.revisedLatex.trim()
-        : paragraphLatex;
     const rationale =
       typeof parsed.rationale === 'string' && parsed.rationale.trim().length > 0
         ? parsed.rationale.trim()
         : uiLanguage === 'zh'
-        ? '已按指令微调该段落。'
-        : 'Revised paragraph per custom instruction.';
+        ? '已按指令微调。'
+        : 'Revised according to the instruction.';
 
-    res.json({ revisedLatex, rationale });
+    if (selectedLatex !== undefined) {
+      if (typeof parsed.replacementLatex !== 'string') {
+        res.status(502).json({ error: 'The model did not return a replacement for the selection.' });
+        return;
+      }
+      res.json({ replacementLatex: parsed.replacementLatex.trim(), rationale });
+      return;
+    }
+
+    const revisedLatex =
+      typeof parsed.revisedLatex === 'string' ? parsed.revisedLatex.trim() : '';
+    res.json({ revisedLatex: revisedLatex || paragraphLatex, rationale });
   } catch (err: unknown) {
     const formatted = formatApiError(err);
     console.error('[PhysRefine /api/audit/micro-edit]', formatted.message);

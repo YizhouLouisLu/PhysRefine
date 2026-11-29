@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { diffWordsWithSpace } from 'diff';
 import {
   Upload,
@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type {
   GlobalPaperContext,
+  LatexSelection,
   LoadedLatexProject,
   ManuscriptSection,
   MicroEditResult,
@@ -24,9 +25,11 @@ import type {
 } from '../types/audit';
 import { SAMPLE_MANUSCRIPTS, type SampleManuscript } from '../data/presets';
 import { SAMPLE_LABELS_ZH, UI_TEXT, type UiLanguage } from '../i18n/translations';
-import { verifyMacroIntegrity } from '../utils/latex';
+import { normalizeLatexNewlines, verifyMacroIntegrity } from '../utils/latex';
+import { getPreviewSelection, getTextareaSelectionAnchor, makeLatexSelection } from '../utils/latexSelection';
 import { parseLatexZipArchive } from '../utils/latexProject';
 import { LatexRenderer } from './LatexRenderer';
+import { SelectionMicroEdit, type SelectionAnchor } from './SelectionMicroEdit';
 
 interface ManuscriptViewProps {
   lang: UiLanguage;
@@ -52,10 +55,15 @@ interface ManuscriptViewProps {
   onResetBaseline: () => void;
   onRunParagraphMicroEdit: (
     paragraphIndex: number,
-    instruction: string,
-    selectedSnippet?: string
+    instruction: string
   ) => Promise<MicroEditResult>;
   onApplyParagraphMicroEdit: (paragraphIndex: number, nextParagraphLatex: string) => void;
+  onRunSelectionMicroEdit: (
+    selection: LatexSelection,
+    instruction: string,
+    signal: AbortSignal
+  ) => Promise<MicroEditResult>;
+  onApplySelectionMicroEdit: (selection: LatexSelection, replacement: string) => boolean;
   onInspectParagraphCritiques: (paragraphIndex: number) => void;
   disabled: boolean;
 }
@@ -80,6 +88,8 @@ export const ManuscriptView: React.FC<ManuscriptViewProps> = ({
   onResetBaseline,
   onRunParagraphMicroEdit,
   onApplyParagraphMicroEdit,
+  onRunSelectionMicroEdit,
+  onApplySelectionMicroEdit,
   onInspectParagraphCritiques,
   disabled,
 }) => {
@@ -87,9 +97,21 @@ export const ManuscriptView: React.FC<ManuscriptViewProps> = ({
   const diffT = UI_TEXT[lang].diff;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Inline Notion micro-edit state
+  const [selectionEdit, setSelectionEdit] = useState<{
+    range: LatexSelection;
+    anchor: SelectionAnchor;
+    source: string;
+  } | null>(null);
+  const [unsupportedPreviewSelection, setUnsupportedPreviewSelection] = useState(false);
+
+  const closeSelectionEdit = useCallback(() => setSelectionEdit(null), []);
+  useEffect(() => {
+    closeSelectionEdit();
+    setUnsupportedPreviewSelection(false);
+  }, [activeScopeLatex, closeSelectionEdit]);
+
+  // Paragraph micro-edit state
   const [activeMicroIdx, setActiveMicroIdx] = useState<number | null>(null);
-  const [microSelectionText, setMicroSelectionText] = useState<string>('');
   const [microInstruction, setMicroInstruction] = useState<string>('');
   const [microLoading, setMicroLoading] = useState(false);
   const [microPreview, setMicroPreview] = useState<{
@@ -153,9 +175,9 @@ export const ManuscriptView: React.FC<ManuscriptViewProps> = ({
     reader.readAsText(file);
   };
 
-  const openMicroEditor = (idx: number, snippet = '') => {
+  const openMicroEditor = (idx: number) => {
+    closeSelectionEdit();
     setActiveMicroIdx(idx);
-    setMicroSelectionText(snippet);
     setMicroError(null);
     if (microPreview && microPreview.paragraphIndex !== idx) {
       setMicroPreview(null);
@@ -164,20 +186,10 @@ export const ManuscriptView: React.FC<ManuscriptViewProps> = ({
 
   const closeMicroEditor = () => {
     setActiveMicroIdx(null);
-    setMicroSelectionText('');
     setMicroInstruction('');
     setMicroPreview(null);
     setMicroError(null);
   };
-
-  // Clear inline micro-edit state whenever the user switches to a different section scope
-  useEffect(() => {
-    setActiveMicroIdx(null);
-    setMicroSelectionText('');
-    setMicroInstruction('');
-    setMicroPreview(null);
-    setMicroError(null);
-  }, [activeSection?.id]);
 
   // Discard stale preview if the underlying paragraph was edited manually in the source textarea
   useEffect(() => {
@@ -189,13 +201,57 @@ export const ManuscriptView: React.FC<ManuscriptViewProps> = ({
     }
   }, [paragraphs, microPreview]);
 
-  const handleParagraphMouseUp = (idx: number) => {
+  const handleSourceSelect = (event: React.SyntheticEvent<HTMLTextAreaElement>) => {
     if (disabled || microLoading) return;
-    const sel = window.getSelection();
-    const text = sel ? sel.toString().trim() : '';
-    if (text.length >= 6 && text.length <= 500) {
-      openMicroEditor(idx, text);
+    const editor = event.currentTarget;
+    const range = makeLatexSelection(editor.value, editor.selectionStart, editor.selectionEnd);
+    if (!range) return;
+    closeMicroEditor();
+    setUnsupportedPreviewSelection(false);
+    setSelectionEdit({
+      range,
+      source: activeScopeLatex,
+      anchor: getTextareaSelectionAnchor(editor, range),
+    });
+  };
+
+  const handlePreviewSelection = (event: React.MouseEvent<HTMLDivElement>, paragraphIndex: number) => {
+    if (disabled || microLoading) return;
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || !selection.rangeCount) {
+      setUnsupportedPreviewSelection(false);
+      return;
     }
+    const domRange = selection.getRangeAt(0);
+    const container = event.currentTarget;
+    if (!container.contains(domRange.startContainer) && !container.contains(domRange.endContainer)) return;
+    const offsets = container.contains(domRange.startContainer) && container.contains(domRange.endContainer)
+      ? getPreviewSelection(paragraphs[paragraphIndex], domRange)
+      : null;
+
+    if (!offsets) {
+      closeSelectionEdit();
+      setUnsupportedPreviewSelection(true);
+      return;
+    }
+
+    const scope = normalizeLatexNewlines(activeScopeLatex);
+    let start = -1;
+    let cursor = 0;
+    // Locate paragraphs in order so repeated prose maps to the occurrence the user selected.
+    for (let index = 0; index <= paragraphIndex; index++) {
+      start = scope.indexOf(paragraphs[index], cursor);
+      if (start === -1) return;
+      cursor = start + paragraphs[index].length;
+    }
+    const range = {
+      start: start + offsets.start,
+      end: start + offsets.end,
+      latex: offsets.latex,
+    };
+    closeMicroEditor();
+    setUnsupportedPreviewSelection(false);
+    setSelectionEdit({ range, source: activeScopeLatex, anchor: domRange.getBoundingClientRect() });
   };
 
   const executeMicroEdit = async (idx: number, promptText: string) => {
@@ -208,11 +264,7 @@ export const ManuscriptView: React.FC<ManuscriptViewProps> = ({
     setMicroError(null);
     setMicroInstruction(trimmed);
     try {
-      const result = await onRunParagraphMicroEdit(
-        idx,
-        trimmed,
-        microSelectionText || undefined
-      );
+      const result = await onRunParagraphMicroEdit(idx, trimmed);
       setMicroPreview({
         paragraphIndex: idx,
         originalLatex: orig,
@@ -424,10 +476,11 @@ export const ManuscriptView: React.FC<ManuscriptViewProps> = ({
         <section className="flex flex-col border border-[#EAEAE7] rounded-lg bg-white overflow-hidden">
           <div className="px-4 py-2.5 border-b border-[#EFEFED] bg-[#FBFBFA] flex items-center justify-between">
             <span className="text-xs font-medium text-[#55534E]">{t.sourceHeader}</span>
-            <span className="text-[11px] font-mono text-[#9B9A97]">UTF-8 · TeX</span>
+            <span className="text-[11px] text-[#9B9A97]">{t.selectionHint}</span>
           </div>
           <textarea
             value={activeScopeLatex}
+            onSelect={handleSourceSelect}
             disabled={disabled}
             onChange={(e) => onActiveScopeLatexChange(e.target.value)}
             spellCheck={false}
@@ -443,6 +496,9 @@ export const ManuscriptView: React.FC<ManuscriptViewProps> = ({
             <span className="text-[11px] text-[#9B9A97] truncate">{t.previewSub}</span>
           </div>
 
+          {unsupportedPreviewSelection && (
+            <p role="status" className="px-4 py-2 text-xs text-[#B56A14]">{t.selectionEditUnmapped}</p>
+          )}
           <div className="flex-1 overflow-y-auto px-7 py-6 space-y-6 max-h-[720px]">
             {paragraphs.length === 0 ? (
               <div className="h-full min-h-[360px] flex flex-col items-center justify-center text-center space-y-2 text-[#787774]">
@@ -482,7 +538,7 @@ export const ManuscriptView: React.FC<ManuscriptViewProps> = ({
                           type="button"
                           disabled={disabled || microLoading}
                           onClick={() =>
-                            isMicroOpen ? closeMicroEditor() : openMicroEditor(idx, '')
+                            isMicroOpen ? closeMicroEditor() : openMicroEditor(idx)
                           }
                           className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium transition-all ${
                             isMicroOpen
@@ -514,31 +570,13 @@ export const ManuscriptView: React.FC<ManuscriptViewProps> = ({
                       )}
                     </div>
 
-                    <div onMouseUp={() => handleParagraphMouseUp(idx)}>
-                      <LatexRenderer latex={para} />
+                    <div onMouseUp={(event) => handlePreviewSelection(event, idx)}>
+                      <LatexRenderer latex={para} selectableProse />
                     </div>
 
                     {/* Notion Inline AI Command Bar */}
                     {isMicroOpen && (
                       <div className="mt-3 pt-3 border-t border-[#EAEAE7] space-y-2.5">
-                        {microSelectionText && (
-                          <div className="flex items-start justify-between gap-2 px-2.5 py-1.5 rounded bg-[#F7F7F5] text-[11px] text-[#55534E]">
-                            <div className="min-w-0">
-                              <span className="font-medium text-[#787774] mr-1.5">
-                                {t.microEditSelectionTag}
-                              </span>
-                              <span className="italic">&ldquo;{microSelectionText}&rdquo;</span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => setMicroSelectionText('')}
-                              className="text-[#9B9A97] hover:text-[#37352F] shrink-0"
-                            >
-                              <X className="w-3 h-3" />
-                            </button>
-                          </div>
-                        )}
-
                         {/* Quick physics micro-edit presets */}
                         <div className="flex flex-wrap items-center gap-1">
                           {t.microEditPresets.map((preset) => (
@@ -681,6 +719,18 @@ export const ManuscriptView: React.FC<ManuscriptViewProps> = ({
           </div>
         </section>
       </div>
+      {selectionEdit?.source === activeScopeLatex && (
+        <SelectionMicroEdit
+          key={`${selectionEdit.range.start}:${selectionEdit.range.end}`}
+          lang={lang}
+          selection={selectionEdit.range}
+          anchor={selectionEdit.anchor}
+          disabled={disabled}
+          onRun={onRunSelectionMicroEdit}
+          onApply={onApplySelectionMicroEdit}
+          onClose={closeSelectionEdit}
+        />
+      )}
     </div>
   );
 };

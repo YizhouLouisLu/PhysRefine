@@ -6,6 +6,20 @@ import type {
   SectionKind,
 } from '../types/audit';
 
+export function normalizeLatexNewlines(latex: string): string {
+  return latex.replace(/\r\n?/g, '\n');
+}
+
+/** Converts a normalized LaTeX offset back to an offset in the original document. */
+export function originalLatexOffset(latex: string, normalizedOffset: number): number {
+  let offset = normalizedOffset;
+  for (const match of latex.matchAll(/\r\n/g)) {
+    if (match.index >= offset) break;
+    offset++;
+  }
+  return offset;
+}
+
 const COMMON_PHYSICS_MACROS: Record<string, string> = {
   '\\dd': '\\mathrm{d}',
   '\\Tr': '\\operatorname{Tr}',
@@ -26,7 +40,7 @@ const COMMON_PHYSICS_MACROS: Record<string, string> = {
  * unless separated by double newlines outside environments.
  */
 export function splitLatexParagraphs(raw: string): string[] {
-  const normalized = raw.replace(/\r\n/g, '\n').trim();
+  const normalized = normalizeLatexNewlines(raw).trim();
   if (!normalized) return [];
 
   const lines = normalized.split('\n');
@@ -105,7 +119,7 @@ function cleanSectionTitle(rawTitle: string): string {
  * while preserving exact raw slices so individual sections can be edited and reassembled cleanly.
  */
 export function parseLatexDocumentSections(fullLatex: string): ManuscriptSection[] {
-  const normalized = fullLatex.replace(/\r\n/g, '\n');
+  const normalized = normalizeLatexNewlines(fullLatex);
   if (!normalized.trim()) return [];
 
   interface Boundary {
@@ -157,6 +171,7 @@ export function parseLatexDocumentSections(fullLatex: string): ManuscriptSection
         kind: 'section',
         title: 'Draft Section',
         rawLatex: trimmed,
+        sourceStart: normalized.length - normalized.trimStart().length,
         paragraphCount: splitLatexParagraphs(trimmed).length,
         equationCount: countDisplayEquations(trimmed),
         labels: inv.labels,
@@ -177,6 +192,7 @@ export function parseLatexDocumentSections(fullLatex: string): ManuscriptSection
       kind: 'preamble',
       title: 'Preamble & Metadata',
       rawLatex: leading,
+      sourceStart: normalized.length - normalized.trimStart().length,
       paragraphCount: splitLatexParagraphs(leading).length,
       equationCount: countDisplayEquations(leading),
       labels: inv.labels,
@@ -187,7 +203,8 @@ export function parseLatexDocumentSections(fullLatex: string): ManuscriptSection
   for (let i = 0; i < boundaries.length; i++) {
     const start = boundaries[i].offset;
     const end = i + 1 < boundaries.length ? boundaries[i + 1].offset : normalized.length;
-    const slice = normalized.slice(start, end).trim();
+    const source = normalized.slice(start, end);
+    const slice = source.trim();
     if (!slice) continue;
     const inv = extractMacroInventory(slice);
     sections.push({
@@ -196,6 +213,7 @@ export function parseLatexDocumentSections(fullLatex: string): ManuscriptSection
       kind: boundaries[i].kind,
       title: boundaries[i].title,
       rawLatex: slice,
+      sourceStart: start + source.length - source.trimStart().length,
       paragraphCount: splitLatexParagraphs(slice).length,
       equationCount: countDisplayEquations(slice),
       labels: inv.labels,
@@ -379,6 +397,7 @@ export interface LatexRenderSegment {
   type: 'text' | 'inline-math' | 'display-math' | 'section' | 'subsection';
   content: string;
   label?: string;
+  sourceStart?: number;
 }
 
 /**
@@ -393,31 +412,39 @@ export function parseLatexForPreview(paragraph: string): LatexRenderSegment[] {
   // Handle leading \section{...} or \subsection{...} even if followed by \label{...} or prose
   const leadingHeadingMatch = trimmed.match(/^\\(sub)?section\*?(?:\[[^\]]*\])?\{/);
   let workingText = trimmed;
+  let workingStart = paragraph.length - paragraph.trimStart().length;
   if (leadingHeadingMatch) {
     const openBraceIdx = leadingHeadingMatch[0].length - 1;
     const extracted = extractBracedContent(trimmed, openBraceIdx);
     if (extracted) {
-      let remainder = trimmed.slice(extracted.endIndex).trim();
+      const afterHeading = trimmed.slice(extracted.endIndex);
+      let remainder = afterHeading.trimStart();
+      let remainderStart = workingStart + extracted.endIndex + afterHeading.length - remainder.length;
       let secLabel: string | undefined;
       const labelMatch = remainder.match(/^\\label\{([^}]+)\}\s*/);
       if (labelMatch) {
         secLabel = labelMatch[1].trim();
-        remainder = remainder.slice(labelMatch[0].length).trim();
+        remainder = remainder.slice(labelMatch[0].length);
+        remainderStart += labelMatch[0].length;
       }
       segments.push({
         type: leadingHeadingMatch[1] ? 'subsection' : 'section',
         content: extracted.content.trim(),
+        sourceStart: workingStart + openBraceIdx + 1 + extracted.content.length - extracted.content.trimStart().length,
         label: secLabel,
       });
       if (!remainder) return segments;
       workingText = remainder;
+      workingStart = remainderStart;
     }
   }
 
   // Strip outer \begin{abstract} / \end{abstract} wrappers cleanly for readable preview
+  const abstractOpening = workingText.match(/^\\begin\{abstract\}\s*/i)?.[0].length ?? 0;
   const unwrapped = workingText
-    .replace(/^\\begin\{abstract\}\s*/i, '')
+    .slice(abstractOpening)
     .replace(/\s*\\end\{abstract\}$/i, '');
+  const unwrappedStart = workingStart + abstractOpening;
 
   const tokenRegex =
     /(\\begin\{(equation|align|gather|multline|eqnarray)\*?\}([\s\S]*?)\\end\{\2\*?\}|\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|(?<!\\)\$(?:\\.|[^$\\])+\$|\\\([\s\S]*?\\\))/g;
@@ -430,6 +457,7 @@ export function parseLatexForPreview(paragraph: string): LatexRenderSegment[] {
       segments.push({
         type: 'text',
         content: unwrapped.slice(lastIndex, match.index),
+        sourceStart: unwrappedStart + lastIndex,
       });
     }
 
@@ -480,6 +508,7 @@ export function parseLatexForPreview(paragraph: string): LatexRenderSegment[] {
     segments.push({
       type: 'text',
       content: unwrapped.slice(lastIndex),
+      sourceStart: unwrappedStart + lastIndex,
     });
   }
 
@@ -515,23 +544,80 @@ export function renderKatexToHtml(math: string, displayMode: boolean): string {
   return rendered;
 }
 
+type ProseReplacement = string | ((match: string[]) => string);
+
+const proseReplacements: [RegExp, ProseReplacement][] = [
+  [/(?<!\\)%.*$/gm, ''],
+  [/\\label\{[^}]+\}/g, ''],
+  [/\\cite[a-zA-Z]*(?:\[([^\]]*)\])?\{([^}]+)\}/g, ([, note, keys]) =>
+    note ? `[${keys}, ${note}]` : `[${keys}]`],
+  [/\\eqref\{([^}]+)\}/g, ([, key]) => `(${key})`],
+  [/\\(?:ref|cref|Cref|autoref)\{([^}]+)\}/g, ([, key]) => `[${key}]`],
+  [/\\(?:emph|textit|textbf|textrm|texttt)\{([^}]+)\}/g, ([, content]) => content],
+  [/\\noindent\b\s*/g, ''],
+  [/\\%/g, '%'],
+  [/\\&/g, '&'],
+  [/\\_/g, '_'],
+  [/~/g, ' '],
+  [/``/g, '\u201C'],
+  [/''/g, '\u201D'],
+  [/---/g, '\u2014'],
+  [/--/g, '\u2013'],
+];
+
+interface SourceSpan {
+  start: number;
+  end: number;
+}
+
+function formatProseLatex(latex: string, spans?: SourceSpan[]): string {
+  let text = latex;
+  for (const [pattern, replacement] of proseReplacements) {
+    if (!spans) {
+      text = typeof replacement === 'string'
+        ? text.replace(pattern, replacement)
+        : text.replace(pattern, (...parts: string[]) => replacement(parts));
+      continue;
+    }
+
+    // Keep generated display text (e.g. a citation or a formatted word) atomic.
+    // Only its outer boundaries correspond to safe positions in the LaTeX.
+    let cursor = 0;
+    let rendered = '';
+    const mapped: SourceSpan[] = [];
+    for (const match of text.matchAll(pattern)) {
+      const start = match.index;
+      const end = start + match[0].length;
+      const value = typeof replacement === 'string' ? replacement : replacement(match);
+      rendered += text.slice(cursor, start) + value;
+      for (let i = cursor; i < start; i++) mapped.push(spans[i]);
+      const span = { start: spans[start].start, end: spans[end - 1].end };
+      for (let i = 0; i < value.length; i++) mapped.push(span);
+      cursor = end;
+    }
+    rendered += text.slice(cursor);
+    for (let i = cursor; i < spans.length; i++) mapped.push(spans[i]);
+    // Reassign entries without spreading a potentially large paragraph into a call.
+    spans.length = mapped.length;
+    for (let i = 0; i < mapped.length; i++) spans[i] = mapped[i];
+    text = rendered;
+  }
+  return text;
+}
+
 export function cleanProseLatex(text: string): string {
-  return text
-    .replace(/(?<!\\)%.*$/gm, '')
-    .replace(/\\label\{[^}]+\}/g, '')
-    .replace(/\\cite[a-zA-Z]*(?:\[([^\]]*)\])?\{([^}]+)\}/g, (_m, note, keys) =>
-      note ? `[${keys}, ${note}]` : `[${keys}]`
-    )
-    .replace(/\\eqref\{([^}]+)\}/g, (_m, key) => `(${key})`)
-    .replace(/\\(?:ref|cref|Cref|autoref)\{([^}]+)\}/g, (_m, key) => `[${key}]`)
-    .replace(/\\(?:emph|textit|textbf|textrm|texttt)\{([^}]+)\}/g, '$1')
-    .replace(/\\noindent\b\s*/g, '')
-    .replace(/\\%/g, '%')
-    .replace(/\\&/g, '&')
-    .replace(/\\_/g, '_')
-    .replace(/~/g, ' ')
-    .replace(/``/g, '\u201C')
-    .replace(/''/g, '\u201D')
-    .replace(/---/g, '\u2014')
-    .replace(/--/g, '\u2013');
+  return formatProseLatex(text);
+}
+
+/** Get a safe source boundary for a character offset in rendered prose. */
+export function proseBoundary(latex: string, offset: number, edge: 'start' | 'end'): number | null {
+  const spans = Array.from({ length: latex.length }, (_, index) => ({
+    start: index,
+    end: index + 1,
+  }));
+  formatProseLatex(latex, spans);
+  const before = spans[offset - 1];
+  const after = spans[offset];
+  if (before && after && before.end > after.start) return null;
+  return (edge === 'start' ? after?.start : before?.end) ?? null;
 }

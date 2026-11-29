@@ -3,14 +3,32 @@ import {
   cleanProseLatex,
   parseLatexForPreview,
   renderKatexToHtml,
+  type LatexRenderSegment,
 } from '../utils/latex';
 
 interface LatexRendererProps {
   latex: string;
   className?: string;
+  selectableProse?: boolean;
 }
 
-function renderInlineLatexString(text: string): React.ReactNode[] {
+function renderProse(segment: LatexRenderSegment, key: number, baseOffset?: number) {
+  const text = cleanProseLatex(segment.content);
+  if (baseOffset === undefined || segment.sourceStart === undefined || !text) {
+    return <React.Fragment key={key}>{text}</React.Fragment>;
+  }
+  return (
+    <span
+      key={key}
+      data-prose-start={baseOffset + segment.sourceStart}
+      data-prose-length={segment.content.length}
+    >
+      {text}
+    </span>
+  );
+}
+
+function renderInlineLatexString(text: string, baseOffset?: number): React.ReactNode[] {
   const segments = parseLatexForPreview(text);
   return segments.map((seg, i) => {
     if (seg.type === 'inline-math') {
@@ -23,12 +41,12 @@ function renderInlineLatexString(text: string): React.ReactNode[] {
         />
       );
     }
-    return <React.Fragment key={i}>{cleanProseLatex(seg.content)}</React.Fragment>;
+    return renderProse(seg, i, baseOffset);
   });
 }
 
 export const LatexRenderer: React.FC<LatexRendererProps> = React.memo(
-  ({ latex, className = '' }) => {
+  ({ latex, className = '', selectableProse = false }) => {
     const segments = useMemo(() => parseLatexForPreview(latex), [latex]);
 
     if (segments.length === 1 && segments[0].type === 'section') {
@@ -36,7 +54,7 @@ export const LatexRenderer: React.FC<LatexRendererProps> = React.memo(
         <h3
           className={`font-serif text-[19px] font-semibold text-[#37352F] tracking-tight ${className}`}
         >
-          {renderInlineLatexString(segments[0].content)}
+          {renderInlineLatexString(segments[0].content, selectableProse ? segments[0].sourceStart : undefined)}
         </h3>
       );
     }
@@ -44,7 +62,7 @@ export const LatexRenderer: React.FC<LatexRendererProps> = React.memo(
     if (segments.length === 1 && segments[0].type === 'subsection') {
       return (
         <h4 className={`font-serif text-[16.5px] font-semibold text-[#37352F] ${className}`}>
-          {renderInlineLatexString(segments[0].content)}
+          {renderInlineLatexString(segments[0].content, selectableProse ? segments[0].sourceStart : undefined)}
         </h4>
       );
     }
@@ -58,7 +76,7 @@ export const LatexRenderer: React.FC<LatexRendererProps> = React.memo(
                 key={idx}
                 className="font-serif text-[19px] font-semibold text-[#37352F] tracking-tight mb-2"
               >
-                {renderInlineLatexString(seg.content)}
+                {renderInlineLatexString(seg.content, selectableProse ? seg.sourceStart : undefined)}
               </h3>
             );
           }
@@ -69,7 +87,7 @@ export const LatexRenderer: React.FC<LatexRendererProps> = React.memo(
                 key={idx}
                 className="font-serif text-[16.5px] font-semibold text-[#37352F] mb-1.5"
               >
-                {renderInlineLatexString(seg.content)}
+                {renderInlineLatexString(seg.content, selectableProse ? seg.sourceStart : undefined)}
               </h4>
             );
           }
@@ -105,7 +123,7 @@ export const LatexRenderer: React.FC<LatexRendererProps> = React.memo(
             );
           }
 
-          return <React.Fragment key={idx}>{cleanProseLatex(seg.content)}</React.Fragment>;
+          return renderProse(seg, idx, selectableProse ? 0 : undefined);
         })}
       </div>
     );
