@@ -1,0 +1,6 @@
+{
+  "name": "PhysRefine",
+  "description": "Theoretical physics manuscript auditor and rewriter for GR, Cosmology, and AdS/CFT with a two-agent Referee and Rewriter pipeline.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
